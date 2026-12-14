@@ -1,0 +1,126 @@
+name: Release
+
+# Creates a release with the configuration zip attached.
+# Start it under Actions > Release > Run workflow (see RELEASING.md).
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "ZUGFeRD version, e.g. 2.6"
+        required: true
+      valid_from:
+        description: "Date the version is valid from (YYYY-MM-DD), used in title and zip name"
+        required: true
+      ref:
+        description: "Branch to release (its current head is used)"
+        required: true
+        default: main
+      draft:
+        description: "Leave the release as draft (publish manually)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ inputs.version }}
+      VALID_FROM: ${{ inputs.valid_from }}
+      CHECK: ${{ github.workspace }}/tools/.github/scripts/release_check.py
+    steps:
+      # The checker comes from the revision the workflow runs from, not from the released tree.
+      - name: Checkout workflow revision (checker)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: tools
+          persist-credentials: false
+
+      - name: Checkout release source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          path: src
+          fetch-depth: 0
+
+      - name: Check inputs
+        working-directory: src
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^[0-9]+(\.[0-9]+)+$ ]] || { echo "::error::version must look like 2.6 or 2.5.2"; exit 1; }
+          [[ "$VALID_FROM" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] && date -d "$VALID_FROM" >/dev/null \
+            || { echo "::error::valid_from must be a date YYYY-MM-DD"; exit 1; }
+          TAG="validation-configuration-zugferd-$VERSION"
+          rc=0; git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null || rc=$?
+          if [ "$rc" -eq 0 ]; then echo "::error::tag $TAG already exists"; exit 1; fi
+          if [ "$rc" -ne 2 ]; then echo "::error::tag lookup failed (exit $rc)"; exit 1; fi
+          # Also drafts: they have no git tag yet.
+          tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" -q '.[].tag_name')
+          if grep -qxF "$TAG" <<< "$tags"; then
+            echo "::error::a release (possibly a draft) for $TAG already exists"; exit 1
+          fi
+          {
+            echo "TAG=$TAG"
+            echo "TITLE=Validator Configuration $VALID_FROM compatible with ZUGFeRD $VERSION"
+            echo "ZIP=validation-configuration-zugferd-$VERSION-$VALID_FROM.zip"
+            echo "SHA=$(git rev-parse HEAD)"
+          } >> "$GITHUB_ENV"
+
+      - name: Build and check zip
+        working-directory: src
+        run: |
+          set -euo pipefail
+          git archive --format=zip -o "$RUNNER_TEMP/$ZIP" "$SHA"
+          python3 "$CHECK" "$RUNNER_TEMP/$ZIP" "$SHA" "$VERSION"
+
+      # Pushing the tag first binds it to the checked commit. The step fails unless the push
+      # created a new remote tag (porcelain flag "*"), so a tag that appeared in the meantime
+      # is never taken over.
+      - name: Create tag
+        working-directory: src
+        run: |
+          set -euo pipefail
+          git tag "$TAG" "$SHA"
+          out=$(git push --porcelain origin "refs/tags/$TAG") || { echo "$out"; exit 1; }
+          echo "$out"
+          grep -q "^\*"$'\t'"refs/tags/$TAG:refs/tags/$TAG" <<< "$out" \
+            || { echo "::error::push did not create a new tag $TAG"; exit 1; }
+          echo "::notice::created tag $TAG at $SHA"
+
+      - name: Create draft release
+        working-directory: src
+        run: |
+          set -euo pipefail
+          url=$(gh release create "$TAG" "$RUNNER_TEMP/$ZIP" --draft --verify-tag \
+            --title "$TITLE" --generate-notes)
+          echo "created $url"
+          id=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" -q ".[] | select(.draft and .tag_name == \"$TAG\") | .id")
+          [ "$(echo "$id" | wc -w)" -eq 1 ] || { echo "::error::expected exactly one draft for $TAG, got: $id"; exit 1; }
+          echo "RELEASE_ID=$id" >> "$GITHUB_ENV"
+
+      - name: Verify uploaded zip
+        working-directory: src
+        run: |
+          set -euo pipefail
+          assets=$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets" -q '.[] | "\(.id) \(.name)"')
+          [ "$(echo "$assets" | wc -l)" -eq 1 ] && [ "${assets#* }" = "$ZIP" ] \
+            || { echo "::error::release must have exactly one asset $ZIP, has: $assets"; exit 1; }
+          gh api -H "Accept: application/octet-stream" \
+            "repos/$GITHUB_REPOSITORY/releases/assets/${assets%% *}" > "$RUNNER_TEMP/downloaded.zip"
+          cmp "$RUNNER_TEMP/$ZIP" "$RUNNER_TEMP/downloaded.zip"
+          python3 "$CHECK" "$RUNNER_TEMP/downloaded.zip" "$SHA" "$VERSION"
+
+      - name: Publish
+        if: ${{ !inputs.draft }}
+        run: |
+          gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" \
+            -F draft=false -f make_latest=true >/dev/null

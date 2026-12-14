@@ -1,0 +1,8 @@
+# Not part of the release zip (git archive); see RELEASING.md.
+# Anchored at the repository root, so files of the same name under Schema/ are kept.
+/.gitattributes export-ignore
+/.github export-ignore
+/.github/** export-ignore
+/RELEASING.md export-ignore
+/BACKLOG.md export-ignore
+/CHANGELOG.md export-ignore
